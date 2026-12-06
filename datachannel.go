@@ -48,6 +48,7 @@ type DataChannel struct {
 	// binaryType                 string
 
 	onMessageHandler    func(DataChannelMessage)
+	borrowMessage       bool
 	openHandlerOnce     sync.Once
 	onOpenHandler       func()
 	dialHandlerOnce     sync.Once
@@ -320,11 +321,22 @@ func (d *DataChannel) OnMessage(f func(msg DataChannelMessage)) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.onMessageHandler = f
+	d.borrowMessage = false
+}
+
+// OnBorrowedMessage registers a synchronous handler. The payload is valid only
+// until the handler returns. OnMessage restores the default owned-payload mode.
+func (d *DataChannel) OnBorrowedMessage(f func(DataChannelMessage)) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.onMessageHandler = f
+	d.borrowMessage = true
 }
 
 func (d *DataChannel) onMessage(msg DataChannelMessage) {
 	d.mu.RLock()
 	handler := d.onMessageHandler
+	borrowed := d.borrowMessage
 	if d.isGracefulClosed {
 		d.mu.RUnlock()
 
@@ -334,6 +346,9 @@ func (d *DataChannel) onMessage(msg DataChannelMessage) {
 
 	if handler == nil {
 		return
+	}
+	if !borrowed {
+		msg.Data = append([]byte{}, msg.Data...)
 	}
 	handler(msg)
 }
@@ -414,13 +429,14 @@ func (d *DataChannel) readLoop() {
 		defer close(readLoopActive)
 	}()
 
+	const initialReadBufferSize = 4 * 1024
 	maxMessageSize := int64(d.api.settingEngine.getSCTPMaxMessageSize())
-	buffer := make([]byte, min(sctpMaxMessageSizeUnsetValue, maxMessageSize))
+	buffer := make([]byte, min(initialReadBufferSize, maxMessageSize))
 	for {
 		n, isString, err := d.dataChannel.ReadDataChannel(buffer)
 		if err == nil {
 			d.onMessage(DataChannelMessage{
-				Data:     append([]byte{}, buffer[:n]...),
+				Data:     buffer[:n:n],
 				IsString: isString,
 			})
 
@@ -467,12 +483,17 @@ func (d *DataChannel) Send(data []byte) error {
 
 // SendText sends the text message to the DataChannel peer.
 func (d *DataChannel) SendText(s string) error {
+	return d.SendTextBytes([]byte(s))
+}
+
+// SendTextBytes sends UTF-8 bytes with the text PPID.
+func (d *DataChannel) SendTextBytes(data []byte) error {
 	err := d.ensureOpen()
 	if err != nil {
 		return err
 	}
 
-	_, err = d.dataChannel.WriteDataChannel([]byte(s), true)
+	_, err = d.dataChannel.WriteDataChannel(data, true)
 
 	return err
 }
